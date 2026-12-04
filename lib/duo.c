@@ -20,7 +20,9 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
+#include <stdint.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -534,29 +536,41 @@ duo_geterr(struct duo_ctx *ctx)
     return (ctx->err[0] ? ctx->err : NULL);
 }
 
+/* Longest Verified Push code accepted, in digits */
+#define DUO_VP_CODE_MAXLEN (sizeof(((struct duo_ctx *)0)->vp_code) - 1)
+
 /*
- * Keep the Verified Push code from preauth only if it is a short string of
- * ASCII digits; it is shown to the user verbatim.
+ * Return 1 if a Verified Push code from preauth is a non-empty string of at
+ * most DUO_VP_CODE_MAXLEN ASCII digits; it is shown to the user verbatim.
  */
-static void
-_duo_store_vp_code(struct duo_ctx *ctx, const char *code)
+static int
+_duo_vp_code_valid(const char *code)
 {
     size_t i, len;
 
-    ctx->vp_code[0] = '\0';
     if (code == NULL) {
-        return;
+        return 0;
     }
     len = strlen(code);
-    if (len == 0 || len >= sizeof(ctx->vp_code)) {
-        return;
+    if (len == 0 || len > DUO_VP_CODE_MAXLEN) {
+        return 0;
     }
     for (i = 0; i < len; i++) {
         if (code[i] < '0' || code[i] > '9') {
-            return;
+            return 0;
         }
     }
-    memcpy(ctx->vp_code, code, len + 1);
+    return 1;
+}
+
+/* Keep the Verified Push code from preauth only if it is valid. */
+static void
+_duo_store_vp_code(struct duo_ctx *ctx, const char *code)
+{
+    ctx->vp_code[0] = '\0';
+    if (_duo_vp_code_valid(code)) {
+        memcpy(ctx->vp_code, code, strlen(code) + 1);
+    }
 }
 
 /* Return 1 if any factor offered in the preauth prompt is a push factor. */
@@ -738,6 +752,349 @@ _duo_preauth(struct duo_ctx *ctx, const char *username,
 
     _JSON_VALUE_FREE(json);
     return (ret);
+}
+
+/*
+ * Structured preauth (duo_preauth). Unlike _duo_preauth() above, this does
+ * not request a text prompt, never calls conv_prompt/conv_status, and
+ * returns the /auth/v2/preauth "devices" list as C data.
+ *
+ * FR-LOG-002: the enrollment portal URL is a per-user secret. It must never
+ * be passed to duo_log(), _duo_seterr(), conv_status() or any other output.
+ */
+
+static const struct {
+    const char  *name;
+    unsigned int bit;
+} _duo_capability_names[] = {
+    { "auto",       DUO_CAP_AUTO },
+    { "push",       DUO_CAP_PUSH },
+    { "sms",        DUO_CAP_SMS },
+    { "phone",      DUO_CAP_PHONE },
+    { "mobile_otp", DUO_CAP_MOBILE_OTP },
+};
+
+/* strdup() plus control-character replacement, for server strings that a
+ * caller is expected to display. NULL in, NULL out. */
+static char *
+_duo_strdup_display(const char *s)
+{
+    char *p;
+
+    if (s == NULL) {
+        return NULL;
+    }
+    if ((p = strdup(s)) != NULL) {
+        duo_sanitize_str(p);
+    }
+    return p;
+}
+
+static unsigned int
+_duo_parse_capabilities(JSON_Array *caps)
+{
+    unsigned int bits = 0;
+    size_t i, j, count;
+
+    count = json_array_get_count(caps);  /* 0 if caps is NULL */
+    for (i = 0; i < count; i++) {
+        const char *cap = json_array_get_string(caps, i);
+        if (cap == NULL) {
+            continue;
+        }
+        for (j = 0; j < sizeof(_duo_capability_names) /
+                sizeof(_duo_capability_names[0]); j++) {
+            if (strcmp(cap, _duo_capability_names[j].name) == 0) {
+                bits |= _duo_capability_names[j].bit;
+                break;
+            }
+        }
+    }
+    return bits;
+}
+
+/*
+ * Fill resp->devices from response.devices. Entries that are not objects or
+ * have no device ID are skipped. A missing "devices" array yields an empty
+ * list. Returns DUO_OK, DUO_SERVER_ERROR or DUO_LIB_ERROR; on error, any
+ * devices already filled are left in resp for duo_preauth_resp_free().
+ */
+static duo_code_t
+_duo_parse_preauth_devices(struct duo_ctx *ctx, JSON_Object *response,
+    duo_preauth_resp_t *resp)
+{
+    JSON_Array *devices = json_object_get_array(response, "devices");
+    size_t i, count = json_array_get_count(devices);
+    int have_default = 0;
+
+    if (count == 0) {
+        return (DUO_OK);
+    }
+    if (count > (size_t)INT_MAX || count > SIZE_MAX / sizeof(duo_device_t)) {
+        _duo_seterr(ctx, "JSON 'devices' too large");
+        return (DUO_SERVER_ERROR);
+    }
+    if ((resp->devices = calloc(count, sizeof(duo_device_t))) == NULL) {
+        _duo_seterr(ctx, "Out of memory");
+        return (DUO_LIB_ERROR);
+    }
+
+    for (i = 0; i < count; i++) {
+        JSON_Object *dev = json_array_get_object(devices, i);
+        const char *id, *name;
+        duo_device_t *out;
+
+        id = json_object_get_string(dev, "device");
+        if (id == NULL || *id == '\0') {
+            continue;
+        }
+        /* Hardware tokens have no display_name, only a (possibly empty)
+         * name; fall back to the device ID so display_name is never NULL. */
+        name = json_object_get_string(dev, "display_name");
+        if (name == NULL || *name == '\0') {
+            name = json_object_get_string(dev, "name");
+        }
+        if (name == NULL || *name == '\0') {
+            name = id;
+        }
+
+        out = &resp->devices[resp->n_devices++];
+        /* The device ID goes back to the API verbatim; don't sanitize it. */
+        if ((out->device = strdup(id)) == NULL ||
+            (out->display_name = _duo_strdup_display(name)) == NULL) {
+            _duo_seterr(ctx, "Out of memory");
+            return (DUO_LIB_ERROR);
+        }
+        if (json_object_get_string(dev, "type") != NULL &&
+            (out->type = _duo_strdup_display(
+                json_object_get_string(dev, "type"))) == NULL) {
+            _duo_seterr(ctx, "Out of memory");
+            return (DUO_LIB_ERROR);
+        }
+        out->capabilities = _duo_parse_capabilities(
+            json_object_get_array(dev, "capabilities"));
+        /* device=auto uses the first device that supports "auto" */
+        if (!have_default && (out->capabilities & DUO_CAP_AUTO)) {
+            out->is_default = 1;
+            have_default = 1;
+        }
+    }
+    if (resp->n_devices == 0) {
+        free(resp->devices);
+        resp->devices = NULL;
+    }
+    return (DUO_OK);
+}
+
+/*
+ * Parse the preauth body in ctx->body (already checked by
+ * _duo_json_response) into resp. Returns DUO_OK, DUO_SERVER_ERROR for an
+ * unusable response, or DUO_LIB_ERROR.
+ */
+static duo_code_t
+_duo_parse_preauth_resp(struct duo_ctx *ctx, duo_preauth_resp_t *resp)
+{
+    JSON_Value *json;
+    JSON_Object *response;
+    const char *result, *status_msg;
+    duo_code_t ret = DUO_SERVER_ERROR;
+
+    if ((json = json_parse_string(ctx->body)) == NULL) {
+        _duo_seterr(ctx, "invalid JSON response");
+        return (DUO_SERVER_ERROR);
+    }
+    response = json_object_get_object(json_value_get_object(json), "response");
+    if (response == NULL) {
+        _duo_seterr(ctx, "JSON missing valid 'response'");
+        goto out;
+    }
+    if ((result = json_object_get_string(response, "result")) == NULL) {
+        _duo_seterr(ctx, "JSON missing valid 'result'");
+        goto out;
+    }
+    status_msg = json_object_get_string(response, "status_msg");
+
+    if (strcasecmp(result, "auth") == 0) {
+        const char *txid = json_object_get_string(response, "txid");
+        const char *code = json_object_get_string(response, "verification_code");
+
+        resp->result = DUO_PREAUTH_AUTH;
+        if ((ret = _duo_parse_preauth_devices(ctx, response, resp)) != DUO_OK) {
+            goto out;
+        }
+        /* The Verified Push code is only meaningful with a txid for /auth */
+        if (txid != NULL && *txid != '\0') {
+            if ((resp->txid = strdup(txid)) == NULL) {
+                goto oom;
+            }
+            if (_duo_vp_code_valid(code) &&
+                (resp->verification_code = strdup(code)) == NULL) {
+                goto oom;
+            }
+            /* json_object_get_number returns 0 if absent */
+            resp->verification_code_expiration =
+                (long)json_object_get_number(response, "expiration");
+        }
+    } else if (strcasecmp(result, "allow") == 0 ||
+               strcasecmp(result, "deny") == 0 ||
+               strcasecmp(result, "enroll") == 0) {
+        /* Same requirement as _duo_preauth() */
+        if (status_msg == NULL) {
+            _duo_seterr(ctx, "JSON missing valid 'status_msg'");
+            ret = DUO_SERVER_ERROR;
+            goto out;
+        }
+        if (strcasecmp(result, "allow") == 0) {
+            resp->result = DUO_PREAUTH_ALLOW;
+        } else if (strcasecmp(result, "deny") == 0) {
+            resp->result = DUO_PREAUTH_DENY;
+        } else {
+            const char *url = json_object_get_string(response,
+                "enroll_portal_url");
+            resp->result = DUO_PREAUTH_ENROLL;
+            /* FR-LOG-002: do NOT log, seterr or otherwise output `url`. */
+            if (url != NULL &&
+                (resp->enroll_portal_url = _duo_strdup_display(url)) == NULL) {
+                goto oom;
+            }
+        }
+    } else {
+        _duo_seterr(ctx, "JSON invalid 'result'");
+        ret = DUO_SERVER_ERROR;
+        goto out;
+    }
+
+    if (status_msg != NULL &&
+        (resp->status_msg = _duo_strdup_display(status_msg)) == NULL) {
+        goto oom;
+    }
+    ret = DUO_OK;
+    goto out;
+
+oom:
+    _duo_seterr(ctx, "Out of memory");
+    ret = DUO_LIB_ERROR;
+out:
+    json_value_free(json);
+    return (ret);
+}
+
+/* Send POST /auth/v2/preauth without text_prompt. */
+static duo_code_t
+_duo_preauth_call(struct duo_ctx *ctx, const char *username,
+    const char *client_ip, int failmode)
+{
+    duo_code_t ret;
+
+    if (duo_add_param(ctx, "username", username) != DUO_OK ||
+        duo_add_optional_param(ctx, "ipaddr", client_ip) != DUO_OK ||
+        _duo_add_hostname_param(ctx) != DUO_OK ||
+        _duo_add_failmode_param(ctx, (failmode == DUO_FAILMODE_SECURE) ?
+            DUO_FAIL_SECURE : DUO_FAIL_SAFE) != DUO_OK ||
+        duo_add_param(ctx, "client_supports_verified_push", "1") != DUO_OK) {
+        duo_reset(ctx);
+        _duo_seterr(ctx, "Couldn't build preauth request");
+        return (DUO_LIB_ERROR);
+    }
+    if ((ret = duo_call(ctx, "POST", DUO_API_VERSION "/preauth",
+            ctx->https_timeout)) != DUO_OK) {
+        return (ret);
+    }
+    return (_duo_json_response(ctx));
+}
+
+duo_code_t
+duo_preauth(struct duo_ctx *ctx, const char *username, const char *client_ip,
+    int failmode, duo_preauth_resp_t **resp)
+{
+    duo_preauth_resp_t *r;
+    duo_code_t ret;
+
+    if (resp == NULL) {
+        if (ctx != NULL) {
+            _duo_seterr(ctx, "need resp to return preauth result");
+        }
+        return (DUO_CLIENT_ERROR);
+    }
+    *resp = NULL;
+    if (ctx == NULL) {
+        return (DUO_CLIENT_ERROR);
+    }
+    if (username == NULL || *username == '\0') {
+        _duo_seterr(ctx, "need username to authenticate");
+        return (DUO_CLIENT_ERROR);
+    }
+    if (failmode != DUO_FAILMODE_SAFE && failmode != DUO_FAILMODE_SECURE) {
+        _duo_seterr(ctx, "invalid failmode");
+        return (DUO_CLIENT_ERROR);
+    }
+    if ((r = calloc(1, sizeof(*r))) == NULL) {
+        _duo_seterr(ctx, "Out of memory");
+        return (DUO_LIB_ERROR);
+    }
+
+    ctx->log_user = username;
+    ctx->log_ip = client_ip;
+
+    ret = duo_sync_time_offset(ctx);
+    if (ret == DUO_OK) {
+        ret = _duo_preauth_call(ctx, username, client_ip, failmode);
+    }
+    if (ret == DUO_OK) {
+        ret = _duo_parse_preauth_resp(ctx, r);
+    }
+
+    ctx->log_user = NULL;
+    ctx->log_ip = NULL;
+
+    if (ret == DUO_OK) {
+        *resp = r;
+        return (ret);
+    }
+    duo_preauth_resp_free(r);
+
+    /* Apply failmode in the same cases as duo_login(). If the allocation
+     * fails *resp stays NULL, which callers must treat as deny. */
+    if (ret == DUO_SERVER_ERROR || ret == DUO_CONN_ERROR ||
+        ret == DUO_CLIENT_ERROR) {
+        if ((r = calloc(1, sizeof(*r))) != NULL) {
+            r->result = (failmode == DUO_FAILMODE_SECURE) ?
+                DUO_PREAUTH_DENY : DUO_PREAUTH_ALLOW;
+            *resp = r;
+        }
+    }
+    return (ret);
+}
+
+static void
+_duo_free_str(char *s)
+{
+    if (s != NULL) {
+        duo_zero_free(s, strlen(s) + 1);
+    }
+}
+
+void
+duo_preauth_resp_free(duo_preauth_resp_t *resp)
+{
+    int i;
+
+    if (resp == NULL) {
+        return;
+    }
+    for (i = 0; i < resp->n_devices; i++) {
+        free(resp->devices[i].device);
+        free(resp->devices[i].display_name);
+        free(resp->devices[i].type);
+    }
+    free(resp->devices);
+    free(resp->status_msg);
+    /* Zeroed (explicit_bzero where available): the URL reveals the user's
+     * enrollment state and grants access to the enrollment portal. */
+    _duo_free_str(resp->enroll_portal_url);
+    _duo_free_str(resp->verification_code);
+    _duo_free_str(resp->txid);
+    duo_zero_free(resp, sizeof(*resp));
 }
 
 duo_code_t
