@@ -21,6 +21,10 @@
 .Fn duo_set_ssl_verify "duo_t *d" "int bool"
 .Ft duo_code_t
 .Fn duo_login "duo_t *d" "const char *username" "const char *client_ip" "int flags" "const char *command"
+.Ft duo_code_t
+.Fn duo_preauth "duo_t *d" "const char *username" "const char *client_ip" "int failmode" "duo_preauth_resp_t **resp"
+.Ft void
+.Fn duo_preauth_resp_free "duo_preauth_resp_t *resp"
 .Ft const char *
 .Fn duo_geterr "duo_t *d"
 .Ft void
@@ -90,6 +94,66 @@ If not
 the 
 .Fa command
 to be authorized will be displayed during push authentication.
+.Pp
+.Fn duo_preauth
+calls the Duo preauth endpoint for
+.Fa username
+and returns the result as data in
+.Fa *resp
+instead of presenting a menu, so that a caller can provide its own
+factor-selection interface. It never calls the conversation functions.
+.Fa failmode
+is
+.Li DUO_FAILMODE_SAFE
+or
+.Li DUO_FAILMODE_SECURE .
+.Fa resp->result
+is one of
+.Li DUO_PREAUTH_ALLOW ,
+.Li DUO_PREAUTH_AUTH ,
+.Li DUO_PREAUTH_DENY
+or
+.Li DUO_PREAUTH_ENROLL .
+For
+.Li DUO_PREAUTH_AUTH ,
+.Fa resp->devices
+lists the user's devices with their
+.Li DUO_CAP_*
+capability bits, and
+.Fa resp->txid
+and
+.Fa resp->verification_code
+are set if the server returned a Verified Push code, which the caller must
+show to the user. For
+.Li DUO_PREAUTH_ENROLL ,
+.Fa resp->enroll_portal_url
+is the enrollment URL; it must not be logged.
+.Fn duo_preauth
+returns
+.Li DUO_OK
+for a valid response. If the service could not be reached or returned an
+unusable response it returns
+.Li DUO_CONN_ERROR ,
+.Li DUO_SERVER_ERROR
+or
+.Li DUO_CLIENT_ERROR
+and sets only
+.Fa resp->result ,
+to
+.Li DUO_PREAUTH_ALLOW
+or
+.Li DUO_PREAUTH_DENY
+according to
+.Fa failmode .
+On any other error
+.Fa *resp
+is
+.Li NULL
+and the caller must deny access. A non-NULL
+.Fa *resp
+must be released with
+.Fn duo_preauth_resp_free ,
+which zeroes sensitive fields before freeing them.
 .Pp
 .Fn duo_geterr
 returns a description of the last-seen error on the specified Duo API

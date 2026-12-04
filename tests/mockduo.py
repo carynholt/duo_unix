@@ -52,6 +52,102 @@ VP_TXID_USERS = (
     VP_BAD_CODE_USER,
 )
 
+# Structured preauth (duo_preauth) users. duo_preauth() must not request a
+# text prompt; these users get the documented /auth/v2/preauth response with
+# a "devices" array instead of "prompt".
+SP_PREFIX = "sp-"
+SP_ENROLL_URL = "https://api-abcd1234.duosecurity.com/portal?code=48bac5d9393fb2c2&akey=DIXXXXXXXXXXXXXXXXXX"
+SP_DEVICES = [
+    {
+        "capabilities": ["auto", "push", "sms", "phone", "mobile_otp"],
+        "device": "DPFZRS9FB0D46QFTM891",
+        "display_name": "iOS (XXX-XXX-0100)",
+        "name": "",
+        "number": "XXX-XXX-0100",
+        "type": "phone",
+    },
+    {
+        "capabilities": ["auto", "sms", "phone", "some_future_factor"],
+        "device": "DPFZRS9FB0D46QFTM892",
+        "display_name": "Landline (XXX-XXX-0200)",
+        "name": "",
+        "number": "XXX-XXX-0200",
+        "type": "phone",
+    },
+    # Hardware token: no display_name or capabilities
+    {"device": "DHEKH0JJIYC1LX3AZWO4", "name": "0", "type": "token"},
+]
+SP_MALFORMED_DEVICES = [
+    "not-an-object",
+    {"display_name": "no device id", "capabilities": ["push"]},
+    {"device": "", "display_name": "empty device id"},
+    {
+        "device": "DPESCAPE",
+        "display_name": "Evil\x1b]0;PWNED\x07 phone",
+        "capabilities": ["push", 7, None],
+    },
+]
+
+
+def structured_preauth(args):
+    """Return (http_code, response dict) for an SP_PREFIX user."""
+    username = args["username"]
+    if args.get("text_prompt"):
+        return 200, {"stat": "FAIL", "code": 40002,
+                     "message": "duo_preauth must not request text_prompt"}
+    if args.get("client_supports_verified_push") != "1":
+        return 200, {"stat": "FAIL", "code": 40002,
+                     "message": "duo_preauth must request Verified Push"}
+    ret = {"stat": "OK"}
+    if username == "sp-allow":
+        ret["response"] = {"result": "allow", "status_msg": "Allowing unknown user"}
+    elif username == "sp-deny":
+        ret["response"] = {"result": "deny", "status_msg": "Your account is disabled"}
+    elif username == "sp-enroll":
+        ret["response"] = {
+            "enroll_portal_url": SP_ENROLL_URL,
+            "result": "enroll",
+            "status_msg": "Enroll an authentication device to proceed",
+        }
+    elif username == "sp-allow-no-status":
+        ret["response"] = {"result": "allow"}
+    elif username == "sp-bad-result":
+        ret["response"] = {"result": "bogus", "status_msg": "?"}
+    elif username == "sp-no-response":
+        pass
+    elif username == "sp-failmode":
+        ret["response"] = {"result": "deny",
+                           "status_msg": "failmode=" + args.get("failmode", "")}
+    elif username == "sp-ipaddr":
+        ret["response"] = {"result": "deny",
+                           "status_msg": "ipaddr=" + args.get("ipaddr", "")}
+    elif username == "sp-auth":
+        ret["response"] = {"result": "auth", "status_msg": "Account is active",
+                           "devices": SP_DEVICES}
+    elif username == "sp-auth-no-devices":
+        ret["response"] = {"result": "auth", "status_msg": "Account is active"}
+    elif username == "sp-auth-all-malformed":
+        ret["response"] = {"result": "auth", "status_msg": "Account is active",
+                           "devices": SP_MALFORMED_DEVICES[:3]}
+    elif username == "sp-auth-malformed":
+        ret["response"] = {"result": "auth", "status_msg": "Account is active",
+                           "devices": SP_MALFORMED_DEVICES}
+    elif username in ("sp-auth-vp", "sp-auth-vp-bad-code", "sp-auth-vp-no-txid"):
+        ret["response"] = {
+            "result": "auth",
+            "status_msg": "Account is active",
+            "devices": SP_DEVICES[:1],
+            "verification_code": "12ab" if username == "sp-auth-vp-bad-code"
+            else VERIFIED_PUSH_CODE,
+            "expiration": 2000000000,
+        }
+        if username != "sp-auth-vp-no-txid":
+            ret["response"]["txid"] = VERIFIED_PUSH_TXID
+    else:
+        return 404, None
+    return 200, ret
+
+
 tx_msgs = {
     VERIFIED_PUSH_TXID: [
         "0:Please enter verification code " + VERIFIED_PUSH_CODE + " into Duo Mobile...",
@@ -268,6 +364,13 @@ class MockDuoHandler(BaseHTTPRequestHandler):
             return self._send(int(self.args["username"]))
         except:
             ret = {"stat": "OK"}
+
+        if (self.path == "/auth/v2/preauth"
+                and self.args["username"].startswith(SP_PREFIX)):
+            code, ret = structured_preauth(self.args)
+            if ret is None:
+                return self._send(code)
+            return self._send(code, json.dumps(ret))
 
         if self.path == "/auth/v2/preauth":
             # text_prompt should always be set
