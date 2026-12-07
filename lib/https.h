@@ -38,8 +38,10 @@ typedef enum {
  * negotiated floor at the library default). */
 HTTPScode https_init(const char *cafile, const char *http_proxy, int min_tls);
 
-/* Open HTTPS connection to host[:port] */
-HTTPScode https_open(https_t **hp, const char *host, const char *useragent);
+/* Open HTTPS connection to host[:port].  connect_msecs is the timeout for
+ * TCP connect and TLS handshake phases; <=0 uses built-in defaults. */
+HTTPScode https_open(https_t **hp, const char *host, const char *useragent,
+    int connect_msecs);
 
 /* Send request, return 0 for success or -1 on error */
 HTTPScode https_send(

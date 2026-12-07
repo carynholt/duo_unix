@@ -487,7 +487,8 @@ duo_call(struct duo_ctx *ctx, const char *method, const char *uri, int msecs)
 
     for (i = 0; i < 3; i++) {
         if (ctx->https == NULL &&
-            (err = https_open(&ctx->https, ctx->host, ctx->useragent)) != HTTPS_OK) {
+            (err = https_open(&ctx->https, ctx->host, ctx->useragent,
+                ctx->https_timeout)) != HTTPS_OK) {
             if (err == HTTPS_ERR_SERVER) {
                 sleep(1 << i);
                 continue;
