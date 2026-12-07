@@ -197,4 +197,36 @@ duo_code_t duo_preauth(
  * being freed. NULL is a no-op. */
 void duo_preauth_resp_free(duo_preauth_resp_t *resp);
 
+/*
+ * Structured async auth. Send POST /auth/v2/auth with a direct factor (push,
+ * phone, sms, passcode, or mobile_otp) and handle the result. Async factors
+ * (push, phone) poll /auth_status; sync factors (sms, passcode, mobile_otp)
+ * return immediately.
+ *
+ * device:   device ID from duo_preauth_resp_t (required for push/phone/sms;
+ *           NULL is accepted for passcode/mobile_otp)
+ * factor:   "push", "phone", "sms", "passcode", or "mobile_otp"
+ * passcode: OTP for factor="passcode" or "mobile_otp"; NULL otherwise
+ * vp_txid:  Verified Push txid from duo_preauth_resp_t.txid; NULL if not VP
+ *
+ * Returns DUO_OK (approved), DUO_FAIL (denied), DUO_CONN_ERROR,
+ * DUO_SERVER_ERROR, DUO_CLIENT_ERROR, or DUO_LIB_ERROR.
+ *
+ * For factor="sms", DUO_OK means codes were sent; the caller must prompt for
+ * the OTP and call duo_auth() again with factor="passcode".
+ *
+ * Uses ctx->conv_status (set via duo_set_conv_funcs) for status messages from
+ * the /auth_status polling loop. FR-LOG-002: vp_txid and passcode are never
+ * logged.
+ */
+duo_code_t duo_auth(
+    duo_t *d,
+    const char *username,
+    const char *client_ip,  /* may be NULL */
+    const char *device,     /* device ID; NULL allowed for passcode */
+    const char *factor,     /* "push", "phone", "sms", "passcode", "mobile_otp" */
+    const char *passcode,   /* OTP; NULL unless factor is passcode/mobile_otp */
+    const char *vp_txid     /* Verified Push txid from preauth; NULL if not VP */
+);
+
 #endif /* DUO_H */

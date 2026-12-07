@@ -1098,6 +1098,153 @@ duo_preauth_resp_free(duo_preauth_resp_t *resp)
 }
 
 duo_code_t
+duo_auth(struct duo_ctx *ctx, const char *username, const char *client_ip,
+    const char *device, const char *factor, const char *passcode,
+    const char *vp_txid)
+{
+    duo_code_t ret;
+    int is_async;
+    char poll_txid[256];
+    int i;
+
+    if (ctx == NULL || username == NULL || *username == '\0' ||
+            factor == NULL || *factor == '\0') {
+        if (ctx != NULL)
+            _duo_seterr(ctx, "need username and factor to authenticate");
+        return (DUO_CLIENT_ERROR);
+    }
+    if ((strcmp(factor, "push") == 0 || strcmp(factor, "phone") == 0 ||
+            strcmp(factor, "sms") == 0) &&
+            (device == NULL || *device == '\0')) {
+        _duo_seterr(ctx, "device required for factor %s", factor);
+        return (DUO_CLIENT_ERROR);
+    }
+
+    ctx->log_user = username;
+    ctx->log_ip = client_ip;
+
+    /* push and phone use async /auth + /auth_status polling; others are sync */
+    is_async = (strcmp(factor, "push") == 0 || strcmp(factor, "phone") == 0);
+
+    if (duo_add_param(ctx, "username", username) != DUO_OK ||
+            duo_add_param(ctx, "factor", factor) != DUO_OK ||
+            duo_add_optional_param(ctx, "device", device) != DUO_OK ||
+            /* FR-LOG-002: passcode is not logged via duo_add_param */
+            duo_add_optional_param(ctx, "passcode", passcode) != DUO_OK ||
+            duo_add_optional_param(ctx, "txid", vp_txid) != DUO_OK ||
+            duo_add_param(ctx, "async", is_async ? "1" : "0") != DUO_OK ||
+            duo_add_optional_param(ctx, "ipaddr", client_ip) != DUO_OK ||
+            _duo_add_hostname_param(ctx) != DUO_OK) {
+        return (DUO_LIB_ERROR);
+    }
+
+    /* Async calls should return a txid immediately; apply timeout only for
+     * synchronous calls that wait for a final result. */
+    ret = duo_call(ctx, "POST", DUO_API_VERSION "/auth",
+        is_async ? DUO_NO_TIMEOUT : ctx->https_timeout);
+    if (ret != DUO_OK) {
+        /* HTTP 400 with a VP txid: expired or rejected by the server */
+        if (vp_txid != NULL && *vp_txid != '\0' && ctx->http_code == 400) {
+            _duo_vp_rejected(ctx);
+            ret = DUO_FAIL;
+        }
+        return (ret);
+    }
+    if ((ret = _duo_json_response(ctx)) != DUO_OK) {
+        return (ret);
+    }
+
+    if (!is_async) {
+        /* Sync response: parse result and optional status_msg directly */
+        JSON_Value *json = json_parse_string(ctx->body);
+        JSON_Object *json_obj = json_value_get_object(json);
+        JSON_Object *response;
+        _JSON_FIND_OBJECT(response, json_obj, "response", json);
+        const char *result;
+        _JSON_FIND_STRING(result, response, "result", json);
+        const char *status_msg = json_object_get_string(response, "status_msg");
+        if (ctx->conv_status != NULL && status_msg != NULL && *status_msg != '\0') {
+            ctx->conv_status(ctx->conv_arg, status_msg);
+        }
+        if (strcasecmp(result, "allow") == 0) {
+            ret = DUO_OK;
+        } else if (strcasecmp(result, "deny") == 0) {
+            _duo_seterr(ctx, "%s", status_msg != NULL ? status_msg : "denied");
+            ret = DUO_FAIL;
+        } else {
+            _duo_seterr(ctx, "JSON invalid 'result': %s", result);
+            ret = DUO_SERVER_ERROR;
+        }
+        _JSON_VALUE_FREE(json);
+        return (ret);
+    }
+
+    /* Async: extract txid from /auth response for polling */
+    {
+        JSON_Value *json = json_parse_string(ctx->body);
+        JSON_Object *json_obj = json_value_get_object(json);
+        JSON_Object *response;
+        _JSON_FIND_OBJECT(response, json_obj, "response", json);
+        const char *txid_str;
+        _JSON_FIND_STRING(txid_str, response, "txid", json);
+        if (strlcpy(poll_txid, txid_str, sizeof(poll_txid)) >= sizeof(poll_txid)) {
+            _JSON_VALUE_FREE(json);
+            return (DUO_LIB_ERROR);
+        }
+        _JSON_VALUE_FREE(json);
+    }
+
+    /* Status separator between prompt and polling messages */
+    if (ctx->conv_status != NULL) {
+        ctx->conv_status(ctx->conv_arg, "");
+    }
+
+    /* Poll /auth_status up to 20 times */
+    ret = DUO_SERVER_ERROR;
+    for (i = 0; i < 20; i++) {
+        if ((ret = duo_add_param(ctx, "txid", poll_txid)) != DUO_OK ||
+                (ret = duo_call(ctx, "GET",
+                    DUO_API_VERSION "/auth_status", DUO_NO_TIMEOUT)) != DUO_OK ||
+                (ret = _duo_json_response(ctx)) != DUO_OK) {
+            break;
+        }
+
+        JSON_Value *json_new = json_parse_string(ctx->body);
+        JSON_Object *json_obj_new = json_value_get_object(json_new);
+        JSON_Object *json_response_new;
+        _JSON_FIND_OBJECT(json_response_new, json_obj_new, "response", json_new);
+        const char *status_msg_new =
+            json_object_get_string(json_response_new, "status_msg");
+        if (ctx->conv_status != NULL && status_msg_new != NULL &&
+                *status_msg_new != '\0') {
+            ctx->conv_status(ctx->conv_arg, status_msg_new);
+        }
+        const char *result_new;
+        _JSON_FIND_STRING(result_new, json_response_new, "result", json_new);
+        if (strcasecmp(result_new, "waiting") != 0) {
+            if (strcasecmp(result_new, "allow") == 0) {
+                ret = DUO_OK;
+            } else if (strcasecmp(result_new, "deny") == 0) {
+                _duo_seterr(ctx, "%s",
+                    status_msg_new != NULL ? status_msg_new : "denied");
+                ret = DUO_FAIL;
+            } else {
+                _duo_seterr(ctx, "JSON invalid 'result': %s", result_new);
+                ret = DUO_SERVER_ERROR;
+            }
+            _JSON_VALUE_FREE(json_new);
+            break;
+        }
+        _JSON_VALUE_FREE(json_new);
+    }
+    if (i == 20) {
+        _duo_seterr(ctx, "Authentication timed out");
+        ret = DUO_FAIL;
+    }
+    return (ret);
+}
+
+duo_code_t
 _duo_prompt(struct duo_ctx *ctx, int flags, char *buf,
     size_t sz,  char *p, size_t sp)
 {
