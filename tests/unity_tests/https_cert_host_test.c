@@ -72,9 +72,15 @@ make_cert(const char *cn, const char *san)
     TEST_ASSERT_NOT_NULL(cert);
 
     if (cn != NULL) {
+        /* Build the name separately: OpenSSL 4 makes X509_get_subject_name()
+         * return const, so the subject can't be edited in place. */
+        X509_NAME *name = X509_NAME_new();
+        TEST_ASSERT_NOT_NULL(name);
         TEST_ASSERT_EQUAL(1, X509_NAME_add_entry_by_txt(
-            X509_get_subject_name(cert), "CN", MBSTRING_UTF8,
+            name, "CN", MBSTRING_UTF8,
             (const unsigned char *)cn, -1, -1, 0));
+        TEST_ASSERT_EQUAL(1, X509_set_subject_name(cert, name));
+        X509_NAME_free(name);
     }
     if (san != NULL) {
         GENERAL_NAMES *names = sk_GENERAL_NAME_new_null();
@@ -129,7 +135,8 @@ matches_cns(int type, const char *first, const char *second, const char *hostnam
     int i, result;
 
     TEST_ASSERT_NOT_NULL(cert);
-    subject = X509_get_subject_name(cert);
+    subject = X509_NAME_new(); /* see make_cert() */
+    TEST_ASSERT_NOT_NULL(subject);
     cns[0] = first;
     cns[1] = second;
     for (i = 0; i < 2 && cns[i] != NULL; i++) {
@@ -138,6 +145,8 @@ matches_cns(int type, const char *first, const char *second, const char *hostnam
         TEST_ASSERT_EQUAL(type, ASN1_STRING_type(X509_NAME_ENTRY_get_data(
             X509_NAME_get_entry(subject, X509_NAME_entry_count(subject) - 1))));
     }
+    TEST_ASSERT_EQUAL(1, X509_set_subject_name(cert, subject));
+    X509_NAME_free(subject);
     result = _https_cert_matches_host(cert, hostname);
     X509_free(cert);
     return (result);
