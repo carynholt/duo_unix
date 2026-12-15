@@ -461,10 +461,11 @@ _BIO_new_base64(void)
  */
 static HTTPScode
 _establish_ssl_connection(struct https_request * const req,
-        const char * const hostname)
+        const char * const hostname, int connect_msecs)
 {
     BIO *sbio;
     int n;
+    int tls_msecs = connect_msecs > 0 ? connect_msecs : 5000;
 
     /* Establish SSL connection */
     if ((sbio = BIO_new_ssl(ctx.ssl_ctx, 1)) == NULL) {
@@ -484,7 +485,7 @@ _establish_ssl_connection(struct https_request * const req,
 #endif
 
     while (BIO_do_handshake(req->cbio) <= 0) {
-        if ((n = _BIO_wait(req->cbio, 5000)) != 1) {
+        if ((n = _BIO_wait(req->cbio, tls_msecs)) != 1) {
             ctx.errstr = n ? _SSL_strerror() : "SSL handshake timed out";
             return (n ? HTTPS_ERR_SYSTEM : HTTPS_ERR_SERVER);
         }
@@ -507,17 +508,19 @@ static HTTPScode
 _establish_connection_with_ssl_retry(struct https_request * const req,
         const char * const api_host,
         const char * const api_port,
-        const char * const hostname)
+        const char * const hostname,
+        int connect_msecs)
 {
 #ifndef HAVE_GETADDRINFO
     /* Systems that don't have getaddrinfo: establish TCP, then SSL */
-    HTTPScode tcp_result = _establish_connection(req, api_host, api_port);
+    HTTPScode tcp_result = _establish_connection(req, api_host, api_port,
+        connect_msecs);
     if (tcp_result != HTTPS_OK) {
         return tcp_result;
     }
 
     /* TCP connection successful, now establish SSL */
-    return _establish_ssl_connection(req, hostname);
+    return _establish_ssl_connection(req, hostname, connect_msecs);
 
 #else /* HAVE_GETADDRINFO */
 
@@ -546,6 +549,8 @@ _establish_connection_with_ssl_retry(struct https_request * const req,
         return HTTPS_ERR_SYSTEM;
     }
 
+    int tcp_msecs = connect_msecs > 0 ? connect_msecs : 10000;
+
     /* Try each address for both TCP connection and SSL handshake */
     HTTPScode ssl_error = HTTPS_ERR_SERVER; /* Default fallback */
     for (cur_res = res; cur_res; cur_res = cur_res->ai_next) {
@@ -572,7 +577,7 @@ _establish_connection_with_ssl_retry(struct https_request * const req,
             goto ssl_fail;
         }
 
-        socket_error = _fd_wait(connected_socket, 10000);
+        socket_error = _fd_wait(connected_socket, tcp_msecs);
         if (socket_error != 1) {
             goto ssl_fail;
         }
@@ -590,7 +595,8 @@ _establish_connection_with_ssl_retry(struct https_request * const req,
         connected_socket = -1;
 
         /* Try SSL connection on this socket */
-        if ((ssl_error = _establish_ssl_connection(req, hostname)) == HTTPS_OK) {
+        if ((ssl_error = _establish_ssl_connection(req, hostname,
+                connect_msecs)) == HTTPS_OK) {
             freeaddrinfo(res);
             return HTTPS_OK;
         }
@@ -628,12 +634,14 @@ _establish_connection_with_ssl_retry(struct https_request * const req,
 static HTTPScode
 _establish_connection(struct https_request * const req,
         const char * const api_host,
-        const char * const api_port)
+        const char * const api_port,
+        int connect_msecs)
 {
 #ifndef HAVE_GETADDRINFO
     /* Systems that don't have getaddrinfo can use the BIO
        wrappers, but only get IPv4 support. */
     int n;
+    int tcp_msecs = connect_msecs > 0 ? connect_msecs : 10000;
 
     if ((req->cbio = BIO_new(BIO_s_connect())) == NULL) {
         ctx.errstr = _SSL_strerror();
@@ -644,7 +652,7 @@ _establish_connection(struct https_request * const req,
     BIO_set_nbio(req->cbio, 1);
 
     while (BIO_do_connect(req->cbio) <= 0) {
-        if ((n = _BIO_wait(req->cbio, 10000)) != 1) {
+        if ((n = _BIO_wait(req->cbio, tcp_msecs)) != 1) {
             ctx.errstr = n ? _SSL_strerror() : "Connection timed out";
             return (n ? HTTPS_ERR_SYSTEM : HTTPS_ERR_SERVER);
         }
@@ -682,6 +690,8 @@ _establish_connection(struct https_request * const req,
         return HTTPS_ERR_SYSTEM;
     }
 
+    int tcp_msecs = connect_msecs > 0 ? connect_msecs : 10000;
+
     /* Connect */
     for (cur_res = res; cur_res; cur_res = cur_res->ai_next) {
         int sock_flags;
@@ -707,7 +717,7 @@ _establish_connection(struct https_request * const req,
             goto fail;
         }
 
-        socket_error = _fd_wait(connected_socket, 10000);
+        socket_error = _fd_wait(connected_socket, tcp_msecs);
         if (socket_error != 1) {
             goto fail;
         }
@@ -964,7 +974,8 @@ _warn_on_tls_downgrade(SSL *ssl)
 }
 
 HTTPScode
-https_open(struct https_request **reqp, const char *host, const char *useragent)
+https_open(struct https_request **reqp, const char *host, const char *useragent,
+    int connect_msecs)
 {
     struct https_request *req;
     BIO *b64;
@@ -1005,7 +1016,7 @@ https_open(struct https_request **reqp, const char *host, const char *useragent)
     /* Connect to server */
     if (!ctx.proxy) {
         /* For direct connections, establish TCP + SSL with retry on multiple IPs */
-        connection_error = _establish_connection_with_ssl_retry(req, req->host, req->port, req->host);
+        connection_error = _establish_connection_with_ssl_retry(req, req->host, req->port, req->host, connect_msecs);
         if (connection_error != HTTPS_OK) {
             https_close(&req);
             return connection_error;
@@ -1018,7 +1029,8 @@ https_open(struct https_request **reqp, const char *host, const char *useragent)
     }
 
     /* For proxy connections, establish TCP connection first */
-    connection_error = _establish_connection(req, ctx.proxy, ctx.proxy_port);
+    connection_error = _establish_connection(req, ctx.proxy, ctx.proxy_port,
+        connect_msecs);
     if (connection_error != HTTPS_OK) {
         https_close(&req);
         return connection_error;
@@ -1047,16 +1059,19 @@ https_open(struct https_request **reqp, const char *host, const char *useragent)
         BIO_puts(req->cbio, "\r\n");
         (void)BIO_flush(req->cbio);
 
-        while ((n = BIO_read(req->cbio, ctx.parse_buf,
-                    sizeof(ctx.parse_buf))) <= 0) {
-            if ((n = _BIO_wait(req->cbio, 5000)) != 1) {
-                if (n == 0) {
-                    ctx.errstr = "Proxy connection timed out";
-                } else {
-                    ctx.errstr = "Proxy connection error";
+        {
+            int proxy_msecs = connect_msecs > 0 ? connect_msecs : 5000;
+            while ((n = BIO_read(req->cbio, ctx.parse_buf,
+                        sizeof(ctx.parse_buf))) <= 0) {
+                if ((n = _BIO_wait(req->cbio, proxy_msecs)) != 1) {
+                    if (n == 0) {
+                        ctx.errstr = "Proxy connection timed out";
+                    } else {
+                        ctx.errstr = "Proxy connection error";
+                    }
+                    https_close(&req);
+                    return HTTPS_ERR_SERVER;
                 }
-                https_close(&req);
-                return HTTPS_ERR_SERVER;
             }
         }
         /* Tolerate HTTP proxies that respond with an
@@ -1074,7 +1089,7 @@ https_open(struct https_request **reqp, const char *host, const char *useragent)
         }
     }
     /* Establish SSL connection */
-    connection_error = _establish_ssl_connection(req, req->host);
+    connection_error = _establish_ssl_connection(req, req->host, connect_msecs);
     if (connection_error != HTTPS_OK) {
         https_close(&req);
         return connection_error;

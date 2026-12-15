@@ -265,6 +265,7 @@ class MockDuoHandler(BaseHTTPRequestHandler):
         else:
             args = dict(urllib.parse.parse_qsl(self.qs))
         print("got {0} {1} args: {2}".format(self.method, self.path, args))
+        sys.stdout.flush()
         return args
 
     def _get_tx_response(self, txid, is_async):
@@ -563,6 +564,69 @@ class MockDuoHandler(BaseHTTPRequestHandler):
                     ret["response"] = {"txid": txid}
                 else:
                     ret["response"] = self._get_tx_response(txid, 0)
+            elif (self.args["username"].startswith(SP_PREFIX) and
+                  self.args["factor"] in
+                  ("push", "phone", "sms", "passcode", "mobile_otp")):
+                # Structured auth: direct factor for sp-* users (duo_auth API).
+                # factor=prompt is handled above; this branch handles direct factors
+                # so sp-* usernames are not routed through the old text-menu path.
+                username = self.args["username"]
+                factor = self.args["factor"]
+                device = self.args.get("device", "")
+                vp_txid = self.args.get("txid", None)
+
+                if factor in ("push", "phone"):
+                    # Async: return txid so the caller can poll /auth_status.
+                    # sp-auth-vp requires the VP txid; all others use the
+                    # device-to-txid table below.
+                    if username == "sp-auth-vp" and vp_txid != VERIFIED_PUSH_TXID:
+                        ret["response"] = {
+                            "result": "deny",
+                            "status_msg": "sp-auth-vp requires VP txid in /auth",
+                        }
+                    elif factor == "push":
+                        # VP push: caller passed the preauth txid back in.
+                        # Regular push: assign txid by device.
+                        if vp_txid == VERIFIED_PUSH_TXID:
+                            poll_txid = VERIFIED_PUSH_TXID
+                        elif device == SP_DEVICES[0]["device"]:
+                            poll_txid = "txPUSH1"
+                        else:
+                            poll_txid = "txPUSH1"
+                        if self.args.get("async") == "1":
+                            ret["response"] = {"txid": poll_txid}
+                        else:
+                            ret["response"] = self._get_tx_response(poll_txid, 0)
+                    else:  # phone
+                        if device == SP_DEVICES[1]["device"]:
+                            poll_txid = "txVOICE2"
+                        else:
+                            poll_txid = "txVOICE1"
+                        if self.args.get("async") == "1":
+                            ret["response"] = {"txid": poll_txid}
+                        else:
+                            ret["response"] = self._get_tx_response(poll_txid, 0)
+                elif factor == "sms":
+                    # Sync: notify that new codes were sent.
+                    ret["response"] = {
+                        "result": "allow",
+                        "status_msg": "New SMS passcodes sent.",
+                    }
+                else:  # passcode or mobile_otp
+                    # Accept known test passcodes; reject everything else.
+                    # "push1" is a test workaround so FR-AUTH-003-passcode can
+                    # keep sending it; "123456" is a clean test OTP.
+                    passcode = self.args.get("passcode", "")
+                    if passcode in ("123456", "push1"):
+                        ret["response"] = {
+                            "result": "allow",
+                            "status_msg": "Success. Logging you in...",
+                        }
+                    else:
+                        ret["response"] = {
+                            "result": "deny",
+                            "status_msg": "Invalid passcode, please try again.",
+                        }
             else:
                 ret["response"] = {
                     "result": "deny",
